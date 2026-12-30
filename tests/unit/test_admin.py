@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+
+import pytest
 from conftest import as_user
 
 
@@ -84,3 +87,77 @@ def test_admin_skill_load_pills(admin_client, tmp_path):
     assert r.status_code == 200, r.text
     skills = {s["name"]: s["load"] for s in client.get("/admin/profile").json()["skills"]}
     assert skills == {"always-on": "inline", "on-demand": "deferred", "orphan": "unused"}
+
+
+KEY = "ANTHROPIC_API_KEY"
+
+
+@pytest.fixture
+def env_client(admin_client, tmp_path, monkeypatch):
+    """The example profile declaring KEY, with nothing set in the environment."""
+
+    def _client():
+        client = admin_client()
+        toml = tmp_path / "profile" / "profile.toml"
+        toml.write_text(toml.read_text().replace("required = []", f'optional = ["{KEY}"]'))
+        # setenv then delenv, so monkeypatch also undoes what apply_env publishes.
+        monkeypatch.setenv(KEY, "placeholder")
+        monkeypatch.delenv(KEY)
+        assert client.post("/admin/profile/reload").status_code == 200
+        return client
+
+    return _client
+
+
+def _env_row(client):
+    return {r["name"]: r for r in client.get("/admin/profile/env").json()["env"]}[KEY]
+
+
+def test_env_set_replaces_the_key_every_time_and_delete_unsets_it(env_client, tmp_path):
+    client = env_client()
+    assert _env_row(client)["source"] == "unset"
+    for value in ("sk-ant-one", "sk-ant-two"):
+        r = client.put(f"/admin/profile/env/{KEY}", json={"value": value})
+        assert r.status_code == 200, r.text
+        assert client.app.state.harness.profile.env[KEY] == value
+        assert os.environ[KEY] == value
+        assert _env_row(client)["source"] == "secrets_file"
+    audits = list((tmp_path / "profile" / "_history").glob(f"*_env_{KEY}"))
+    assert audits and all("sk-ant" not in a.read_text() for a in audits)
+
+    assert client.delete(f"/admin/profile/env/{KEY}").status_code == 200
+    assert KEY not in os.environ
+    assert _env_row(client) == {"name": KEY, "set": False, "required": False, "source": "unset"}
+
+
+def test_env_set_works_on_a_read_only_profile(env_client, tmp_path):
+    """Deployments mount the profile read-only; only the data root is writable."""
+    client = env_client()
+    profile = tmp_path / "profile"
+    profile.chmod(0o555)
+    try:
+        r = client.put(f"/admin/profile/env/{KEY}", json={"value": "sk-ant-new"})
+        assert r.status_code == 200, r.text
+        assert os.environ[KEY] == "sk-ant-new"
+        assert not (profile / "_history").exists()
+        assert list((tmp_path / "data" / "example" / "_history").glob(f"*_env_{KEY}"))
+        assert client.delete(f"/admin/profile/env/{KEY}").status_code == 200
+        assert KEY not in os.environ
+    finally:
+        profile.chmod(0o755)
+
+
+@pytest.mark.parametrize("variable", [KEY, f"EXAMPLE_{KEY}"])
+def test_env_set_refuses_when_the_process_environment_wins(
+    env_client, tmp_path, monkeypatch, variable
+):
+    client = env_client()
+    monkeypatch.setenv(variable, "sk-ant-host")
+    assert client.post("/admin/profile/reload").status_code == 200
+    r = client.put(f"/admin/profile/env/{KEY}", json={"value": "sk-ant-ui"})
+    assert r.status_code == 409
+    assert variable in r.json()["detail"]
+    assert "sk-ant" not in r.text
+    assert not (tmp_path / "data" / "example" / "secrets.env").exists()
+    assert client.app.state.harness.profile.env[KEY] == "sk-ant-host"
+    assert _env_row(client)["source"] == "environment"

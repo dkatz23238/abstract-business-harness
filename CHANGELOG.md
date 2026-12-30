@@ -3,6 +3,18 @@
 Versions follow [semver](https://semver.org). Each release is a `vX.Y.Z`
 git tag and the Docker image tags `X.Y.Z`, `X.Y`, and `latest`.
 
+## 0.2.2
+
+### Fixed
+
+- Admin → env: setting or deleting a variable no longer answers HTTP 500 when
+  the profile is mounted read-only. The audit record then goes to
+  `<data-root>/<profile>/_history/`.
+- A variable changed a second time in the UI takes effect right away. Before,
+  the first value stuck until the server restarted.
+- Setting a variable that the process environment also sets now answers 409
+  and names the variable that wins, instead of saving a value nothing uses.
+
 ## 0.2.1
 
 ### Changed

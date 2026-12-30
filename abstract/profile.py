@@ -342,8 +342,11 @@ class Profile:
         a profile. One profile per process, so nothing leaks sideways.
         """
         for key, value in self.env.items():
-            if value != "":
-                os.environ[key] = value
+            _publish(key, value)
+
+    def env_override(self, name: str) -> str | None:
+        """The process variable that beats the secrets file for `name`, if any."""
+        return next((v for v in (_scoped(self.id, name), name) if _process_env(v)), None)
 
     def env_status(self) -> list[dict]:
         """Per declared name: is it set and where from — never the value."""
@@ -351,9 +354,7 @@ class Profile:
         file_values = _read_env_file(self.secrets_file)
         for name in self.env_spec.names:
             value = self.env.get(name, "")
-            if os.environ.get(_scoped(self.id, name)) or (
-                value and os.environ.get(name) == value and name not in file_values
-            ):
+            if self.env_override(name):
                 source = "environment"
             elif name in file_values:
                 source = "secrets_file"
@@ -396,6 +397,35 @@ class Profile:
 
 def _scoped(profile_id: str, name: str) -> str:
     return f"{profile_id.upper().replace('-', '_')}_{name}"
+
+
+# What `apply_env` put into os.environ: name -> (published value, value before).
+# Without this, a published secret would look like a process-environment
+# override on the next load, and a rotated key would be ignored until restart.
+_PUBLISHED: dict[str, tuple[str, str | None]] = {}
+
+
+def _process_env(name: str) -> str | None:
+    """`os.environ[name]` as the process was given it, minus our own writes."""
+    current = os.environ.get(name)
+    if name in _PUBLISHED:
+        published, original = _PUBLISHED[name]
+        if current == published:
+            return original
+    return current
+
+
+def _publish(name: str, value: str) -> None:
+    """Set one variable in os.environ, or put the original back for an empty value."""
+    original = _process_env(name)
+    _PUBLISHED.pop(name, None)
+    if value and value != original:
+        os.environ[name] = value
+        _PUBLISHED[name] = (value, original)
+    elif original is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = original
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -446,8 +476,8 @@ def _resolve_env(
     resolved: dict[str, str] = {}
     for name in spec.names:
         value = (
-            os.environ.get(_scoped(profile_id, name))
-            or os.environ.get(name)
+            _process_env(_scoped(profile_id, name))
+            or _process_env(name)
             or file_values.get(name)
             or spec.defaults.get(name)
             or ""

@@ -9,6 +9,7 @@ Env values are never written into the audit copies.
 from __future__ import annotations
 
 import shutil
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,6 +75,22 @@ def _audit(profile_path: Path, rel: str, previous: bytes | None) -> None:
     dest = profile_path / "_history" / f"{stamp}_{rel.replace('/', '_')}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(previous)
+
+
+def _audit_env(state, name: str, note: bytes) -> None:
+    """Record that a variable changed, never its value.
+
+    Deployments often mount the profile read-only, so the record falls back to
+    the data root, next to the secrets file. The secret is already saved by
+    now: a failed record must not stop the reload that makes it take effect.
+    """
+    error: OSError | None = None
+    for root in (state.profile_path, state.profile.data_dir):
+        try:
+            return _audit(root, f"env/{name}", note)
+        except OSError as exc:
+            error = exc
+    print(f"[admin] could not record the change to {name}: {error!r}", file=sys.stderr)
 
 
 def _validate_copy(src: Path) -> list[str]:
@@ -324,7 +341,14 @@ def mount(app: FastAPI, state) -> None:
             return err
         return {"env": state.profile.env_status()}
 
-    @app.put("/admin/profile/env/{name}", tags=[ADMIN], summary="Set an environment variable")
+    @app.put(
+        "/admin/profile/env/{name}",
+        tags=[ADMIN],
+        summary="Set an environment variable",
+        responses={
+            409: {"description": "The process environment sets this variable and would win."}
+        },
+    )
     async def env_set(name: str, request: Request, body: EnvValueBody):
         """Write one variable into the secrets file and reload.
 
@@ -332,9 +356,19 @@ def mount(app: FastAPI, state) -> None:
         """
         if err := _require_admin(request):
             return err
-        value = body.value
-        write_secret(state.profile, name, value)
-        _audit(state.profile_path, f"env/{name}", b"(value omitted)\n")
+        if override := state.profile.env_override(name):
+            return JSONResponse(
+                {
+                    "detail": (
+                        f"{override} is set in the server's environment, which wins over "
+                        "values saved here. Nothing was changed. Remove it there and restart "
+                        f"the server, then set {name} here."
+                    )
+                },
+                status_code=409,
+            )
+        write_secret(state.profile, name, body.value)
+        _audit_env(state, name, b"(value omitted)\n")
         state.reload_from_disk()
         return {"ok": True, "name": name}
 
@@ -348,7 +382,7 @@ def mount(app: FastAPI, state) -> None:
         if err := _require_admin(request):
             return err
         delete_secret(state.profile, name)
-        _audit(state.profile_path, f"env/{name}", b"(deleted)\n")
+        _audit_env(state, name, b"(deleted)\n")
         state.reload_from_disk()
         return {"ok": True}
 
